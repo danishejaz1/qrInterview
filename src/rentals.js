@@ -15,6 +15,10 @@ function createRentals(db, { now = () => Date.now() } = {}) {
     end: db.prepare('UPDATE rentals SET ended_at = ?, end_reason = ? WHERE id = ?'),
     item: db.prepare('SELECT * FROM items WHERE id = ?'),
     expired: db.prepare('SELECT * FROM rentals WHERE ended_at IS NULL AND started_at < ?'),
+    lastEnded: db.prepare(
+      'SELECT * FROM rentals WHERE item_id = ? AND phone = ? AND ended_at IS NOT NULL ORDER BY ended_at DESC, id DESC LIMIT 1'
+    ),
+    relabel: db.prepare('UPDATE rentals SET end_reason = ? WHERE id = ?'),
   };
 
   const requireItem = (itemId) => {
@@ -44,16 +48,42 @@ function createRentals(db, { now = () => Date.now() } = {}) {
     return { ended: cur };
   });
 
-  // "I forgot to sign out last time and I'm using it again": end the old session
-  // as 'forgot' (its real end time is unknown) and start a new one.
-  const restart = db.transaction((itemId, phone) => {
+  // One scan does whatever fits the item's current state:
+  //   nobody has it          -> sign in
+  //   someone else has it    -> sign them out, sign this person in (handoff)
+  //   this person has it     -> sign out, unless they signed in less than
+  //                             dupMs ago (an accidental double scan is ignored)
+  const scan = db.transaction((itemId, phone, { dupMs = 60 * 1000 } = {}) => {
     requireItem(itemId);
     const cur = active(itemId);
-    if (!cur || cur.phone !== phone) throw new RentalError('not_yours');
     const t = now();
-    q.end.run(t, 'forgot', cur.id);
+    if (!cur) {
+      q.start.run(itemId, phone, t);
+      return { action: 'signed_in', rental: active(itemId) };
+    }
+    if (cur.phone !== phone) {
+      q.end.run(t, 'handoff', cur.id);
+      q.start.run(itemId, phone, t);
+      return { action: 'took_over', previous: cur, rental: active(itemId) };
+    }
+    if (t - cur.started_at < dupMs) return { action: 'duplicate', rental: cur };
+    q.end.run(t, 'returned', cur.id);
+    return { action: 'signed_out', ended: cur };
+  });
+
+  // The "Still using it?" button shown after a scan signs someone out. This is the
+  // forgot-to-sign-out case: they returned it earlier without scanning, took it again,
+  // and their scan just signed them out. Re-label that session 'forgot' (its real end
+  // time is unknown) and start a new one.
+  const resume = db.transaction((itemId, phone, { withinMs = 10 * 60 * 1000 } = {}) => {
+    requireItem(itemId);
+    if (active(itemId)) throw new RentalError('held');
+    const last = q.lastEnded.get(itemId, phone);
+    const t = now();
+    if (!last || last.end_reason !== 'returned' || t - last.ended_at > withinMs) throw new RentalError('too_late');
+    q.relabel.run('forgot', last.id);
     q.start.run(itemId, phone, t);
-    return { ended: cur, rental: active(itemId) };
+    return { rental: active(itemId) };
   });
 
   // Someone else has it, but I have it in my hands now: sign them out, sign me in.
@@ -83,7 +113,7 @@ function createRentals(db, { now = () => Date.now() } = {}) {
     return rows;
   });
 
-  return { active, signIn, signOut, restart, takeOver, adminEnd, sweepTimeouts };
+  return { active, scan, resume, signIn, signOut, takeOver, adminEnd, sweepTimeouts };
 }
 
 module.exports = { createRentals, RentalError };

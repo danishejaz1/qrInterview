@@ -3,6 +3,8 @@ const os = require('node:os');
 const path = require('node:path');
 const express = require('express');
 const cookieParser = require('cookie-parser');
+const fs = require('node:fs');
+const multer = require('multer');
 const QRCode = require('qrcode');
 
 const { openDb } = require('./db');
@@ -14,7 +16,7 @@ const views = require('./views');
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_SESSION_HOURS = Number(process.env.MAX_SESSION_HOURS) || 24;
 const DEFAULT_CC = process.env.DEFAULT_COUNTRY_CODE || '1';
-const APP = process.env.APP_NAME || 'GearLog';
+const APP = process.env.APP_NAME || 'EquipmentLog';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || crypto.randomBytes(6).toString('base64url');
 const BASE_URL = (process.env.PUBLIC_URL || `http://${lanIp()}:${PORT}`).replace(/\/+$/, '');
 const SECURE_COOKIES = BASE_URL.startsWith('https://');
@@ -31,12 +33,35 @@ function lanIp() {
 }
 
 // ---------- data ----------
-const db = openDb(process.env.DB_PATH || path.join(__dirname, '..', 'data', 'gearlog.db'));
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'equipment-log.db');
+const db = openDb(DB_PATH);
 const rentals = createRentals(db);
+
+// Uploaded item photos live next to the database.
+const IMAGES_DIR = path.join(path.dirname(path.resolve(DB_PATH)), 'images');
+fs.mkdirSync(IMAGES_DIR, { recursive: true });
+
+// First run: add a few sample items so the demo has something to scan. Demo items
+// that have no picture yet (for example, from before pictures existed) get their
+// bundled illustration.
+const DEMO_ITEMS = [
+  ['sony-a7iv', 'Sony A7 IV Camera', '/demo/camera.png'],
+  ['canon-2470', 'Canon RF 24-70mm f/2.8 Lens', '/demo/lens.png'],
+  ['dji-rs4', 'DJI RS 4 Gimbal', '/demo/gimbal.png'],
+  ['rode-mic', 'Rode VideoMic Pro+', '/demo/mic.png'],
+];
+if (db.prepare('SELECT COUNT(*) AS n FROM items').get().n === 0) {
+  const add = db.prepare('INSERT INTO items (id, name, image, created_at) VALUES (?, ?, ?, ?)');
+  for (const [id, name, image] of DEMO_ITEMS) add.run(id, name, image, Date.now());
+} else {
+  const fill = db.prepare('UPDATE items SET image = ? WHERE id = ? AND image IS NULL');
+  for (const [id, , image] of DEMO_ITEMS) fill.run(image, id);
+}
 
 const q = {
   item: db.prepare('SELECT * FROM items WHERE id = ?'),
-  addItem: db.prepare('INSERT INTO items (id, name, created_at) VALUES (?, ?, ?)'),
+  addItem: db.prepare('INSERT INTO items (id, name, image, created_at) VALUES (?, ?, ?, ?)'),
+  setImage: db.prepare('UPDATE items SET image = ? WHERE id = ?'),
   delItem: db.prepare('DELETE FROM items WHERE id = ?'),
   itemsWithStatus: db.prepare(`
     SELECT i.*, r.phone, r.started_at
@@ -86,6 +111,34 @@ const cookieOpts = (maxAgeMs) => ({ httpOnly: true, sameSite: 'lax', secure: SEC
 
 const itemUrl = (id) => `${BASE_URL}/i/${encodeURIComponent(id)}`;
 
+// Photo uploads: kept in memory (max 5 MB), checked by their actual bytes, not the
+// browser-reported type, then written to IMAGES_DIR under a random name.
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
+
+function imageExt(buf) {
+  if (buf.length > 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'png';
+  if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
+  if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'webp';
+  return null;
+}
+
+// Returns the new image's URL path, or null if the upload isn't a PNG/JPEG/WebP.
+function saveImage(file) {
+  if (!file) return null;
+  const ext = imageExt(file.buffer);
+  if (!ext) return null;
+  const name = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(IMAGES_DIR, name), file.buffer);
+  return `/images/${name}`;
+}
+
+// Delete an uploaded photo file. Bundled demo pictures are left alone.
+function removeImage(url) {
+  if (!url || !url.startsWith('/images/')) return;
+  const file = path.join(IMAGES_DIR, path.basename(url));
+  fs.rm(file, { force: true }, () => {});
+}
+
 function slugify(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
 }
@@ -110,6 +163,7 @@ app.set('trust proxy', 1);
 app.use(express.urlencoded({ extended: false, limit: '10kb' }));
 app.use(cookieParser());
 app.use(express.static(path.join(__dirname, '..', 'public'), { maxAge: '1h' }));
+app.use('/images', express.static(IMAGES_DIR, { maxAge: '7d', immutable: true }));
 
 app.use((req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
@@ -128,10 +182,41 @@ function requirePhone(req, res, next) {
   res.redirect(`/login?next=${encodeURIComponent(req.originalUrl)}`);
 }
 
-// ----- home -----
-app.get('/', (req, res) => {
+// ----- home: demo board -----
+// Shows a scannable QR code for every item and its live status, so a phone can scan
+// straight off the screen. Statuses refresh by polling /api/status.
+const qrCache = new Map();
+async function qrFor(id) {
+  const url = itemUrl(id);
+  if (!qrCache.has(url)) {
+    qrCache.set(url, await QRCode.toDataURL(url, { margin: 1, width: 320, errorCorrectionLevel: 'M', color: { dark: '#1a1a1a', light: '#ffffff' } }));
+  }
+  return qrCache.get(url);
+}
+
+function statusRows() {
+  const now = Date.now();
+  return q.itemsWithStatus.all().map((it) => ({
+    id: it.id,
+    name: it.name,
+    image: it.image,
+    out: it.phone != null,
+    holder: it.phone != null ? views.maskPhone(it.phone) : null,
+    since: it.phone != null ? views.fmtDuration(now - it.started_at) : null,
+  }));
+}
+
+app.get('/', async (req, res) => {
   sweep();
-  render(res, views.homePage({ phone: req.phone, mine: req.phone ? q.mine.all(req.phone) : [], now: Date.now(), msg: msgOf(req), devMode }));
+  const items = await Promise.all(statusRows().map(async (it) => ({ ...it, url: itemUrl(it.id), qr: await qrFor(it.id) })));
+  render(res, views.boardPage({ items, phone: req.phone, devMode, msg: msgOf(req) }));
+});
+
+app.get('/api/status', (req, res) => {
+  sweep();
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Build', views.BUILD);
+  res.json(statusRows());
 });
 
 // ----- phone verification -----
@@ -203,47 +288,46 @@ app.post('/logout', (req, res) => {
   res.redirect('/?m=logged_out');
 });
 
-// ----- the page a tag opens -----
+// ----- scanning a tag -----
+// Opening the link IS the action: the backend records it right away, then redirects
+// to a confirmation page, so refreshing or going back never records it a second time.
+const RESULTS = new Set(['signed_in', 'signed_out', 'took_over', 'duplicate', 'resumed', 'held', 'too_late']);
+
 app.get('/i/:id', requirePhone, (req, res) => {
   sweep();
+  res.set('Cache-Control', 'no-store');
   const item = q.item.get(req.params.id);
   if (!item) return render(res, views.notFoundPage({ phone: req.phone, devMode }), 404);
-  render(
-    res,
-    views.itemPage({ item, active: rentals.active(item.id), phone: req.phone, now: Date.now(), msg: msgOf(req), maxHours: MAX_SESSION_HOURS, devMode })
-  );
+
+  const r = rentals.scan(item.id, req.phone);
+  if (r.action === 'took_over') {
+    notify(r.previous.phone, `${APP}: "${item.name}" was scanned by ${views.maskPhone(req.phone)}, so you've been signed out. If that's wrong, contact the equipment manager.`);
+  }
+  console.log(`[scan] ${item.id} ${req.phone} -> ${r.action}`);
+  res.redirect(303, `/i/${encodeURIComponent(item.id)}/done?a=${r.action}`);
 });
 
-// Every action redirects back to the item page (POST-redirect-GET), so a refresh never repeats it.
-function itemAction(fn, okMsg) {
-  return [
-    requirePhone,
-    (req, res) => {
-      const id = req.params.id;
-      const back = (m) => res.redirect(`/i/${encodeURIComponent(id)}?m=${m}`);
-      try {
-        const result = fn(id, req.phone);
-        back(typeof okMsg === 'function' ? okMsg(result) : okMsg);
-      } catch (e) {
-        if (e instanceof RentalError) return e.code === 'no_item' ? res.redirect(`/i/${encodeURIComponent(id)}`) : back(e.code);
-        throw e;
-      }
-    },
-  ];
-}
+app.get('/i/:id/done', requirePhone, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const item = q.item.get(req.params.id);
+  if (!item) return render(res, views.notFoundPage({ phone: req.phone, devMode }), 404);
+  const action = RESULTS.has(req.query.a) ? req.query.a : null;
+  render(res, views.resultPage({ item, action, active: rentals.active(item.id), phone: req.phone, now: Date.now(), maxHours: MAX_SESSION_HOURS, devMode }));
+});
 
-app.post('/i/:id/sign-in', ...itemAction((id, phone) => rentals.signIn(id, phone), (r) => (r.already ? 'already' : 'signed_in')));
-app.post('/i/:id/sign-out', ...itemAction((id, phone) => rentals.signOut(id, phone), 'signed_out'));
-app.post('/i/:id/restart', ...itemAction((id, phone) => rentals.restart(id, phone), 'restarted'));
-app.post(
-  '/i/:id/take-over',
-  ...itemAction((id, phone) => {
-    const r = rentals.takeOver(id, phone);
-    const item = q.item.get(id);
-    notify(r.previous.phone, `${APP}: "${item.name}" was taken over by ${views.maskPhone(phone)}, so you've been signed out. If that's wrong, contact the equipment manager.`);
-    return r;
-  }, 'took_over')
-);
+// "Still using it?" button shown after a sign-out.
+app.post('/i/:id/resume', requirePhone, (req, res) => {
+  const id = req.params.id;
+  let action = 'resumed';
+  try {
+    rentals.resume(id, req.phone);
+  } catch (e) {
+    if (!(e instanceof RentalError)) throw e;
+    if (e.code === 'no_item') return res.redirect(`/i/${encodeURIComponent(id)}/done`);
+    action = e.code;
+  }
+  res.redirect(303, `/i/${encodeURIComponent(id)}/done?a=${action}`);
+});
 
 // ----- admin -----
 function requireAdmin(req, res, next) {
@@ -285,7 +369,7 @@ app.get('/admin', requireAdmin, (req, res) => {
   );
 });
 
-app.post('/admin/items', requireAdmin, (req, res) => {
+app.post('/admin/items', requireAdmin, upload.single('photo'), (req, res) => {
   const name = String(req.body.name || '').trim().slice(0, 100);
   if (!name) return res.redirect('/admin?m=bad_item');
   let id = String(req.body.id || '').trim();
@@ -297,8 +381,20 @@ app.post('/admin/items', requireAdmin, (req, res) => {
   } else if (q.item.get(id)) {
     return res.redirect('/admin?m=item_exists');
   }
-  q.addItem.run(id, name, Date.now());
+  const image = saveImage(req.file);
+  if (req.file && !image) return res.redirect('/admin?m=bad_image');
+  q.addItem.run(id, name, image, Date.now());
   res.redirect('/admin?m=item_added');
+});
+
+app.post('/admin/items/:id/photo', requireAdmin, upload.single('photo'), (req, res) => {
+  const item = q.item.get(req.params.id);
+  if (!item) return res.redirect('/admin');
+  const image = saveImage(req.file);
+  if (!image) return res.redirect('/admin?m=bad_image');
+  q.setImage.run(image, item.id);
+  removeImage(item.image);
+  res.redirect('/admin?m=photo_saved');
 });
 
 app.post('/admin/items/:id/end', requireAdmin, (req, res) => {
@@ -314,7 +410,9 @@ app.post('/admin/items/:id/end', requireAdmin, (req, res) => {
 });
 
 app.post('/admin/items/:id/delete', requireAdmin, (req, res) => {
+  const item = q.item.get(req.params.id);
   q.delItem.run(req.params.id);
+  removeImage(item?.image);
   res.redirect('/admin?m=item_deleted');
 });
 
@@ -323,6 +421,7 @@ app.get('/admin/labels', requireAdmin, async (req, res) => {
   const labels = await Promise.all(
     items.map(async (it) => ({
       name: it.name,
+      image: it.image,
       url: itemUrl(it.id),
       qr: await QRCode.toDataURL(itemUrl(it.id), { margin: 1, width: 360, errorCorrectionLevel: 'M', color: { dark: '#1a1a1a', light: '#ffffff' } }),
     }))
@@ -351,13 +450,14 @@ app.get('/admin/export.csv', requireAdmin, (req, res) => {
         .join(',')
     ),
   ];
-  res.set('Content-Disposition', `attachment; filename="gearlog-history-${new Date().toISOString().slice(0, 10)}.csv"`);
+  res.set('Content-Disposition', `attachment; filename="equipment-log-${new Date().toISOString().slice(0, 10)}.csv"`);
   res.type('text/csv').send(lines.join('\n'));
 });
 
 // ----- errors -----
 app.use((req, res) => render(res, views.notFoundPage({ phone: req.phone, devMode }), 404));
 app.use((err, req, res, _next) => {
+  if (err instanceof multer.MulterError) return res.redirect('/admin?m=bad_image');
   console.error(err);
   res.status(500).type('text').send('Something went wrong.');
 });

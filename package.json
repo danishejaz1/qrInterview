@@ -1,5 +1,5 @@
 {
-  "name": "gearlog",
+  "name": "equipment-log",
   "version": "1.0.0",
   "private": true,
   "description": "Scan-to-sign-in/out tracking for rented equipment (QR + NFC)",
@@ -16,6 +16,7 @@
     "better-sqlite3": "^11.7.0",
     "cookie-parser": "^1.4.7",
     "express": "^5.1.0",
+    "multer": "^2.5.0",
     "qrcode": "^1.5.4"
   }
 }

@@ -50,6 +50,12 @@ function openDb(file) {
       ON rentals(item_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS rentals_phone ON rentals(phone, ended_at);
   `);
+
+  // Added after the first version: a picture for each item (a URL path such as
+  // /demo/camera.png or /images/<file>). Add the column to older databases.
+  const cols = db.prepare('PRAGMA table_info(items)').all().map((c) => c.name);
+  if (!cols.includes('image')) db.exec('ALTER TABLE items ADD COLUMN image TEXT');
+
   return db;
 }
 

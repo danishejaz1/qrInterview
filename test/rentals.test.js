@@ -45,17 +45,6 @@ test('take over signs out the previous person and signs in the new one', () => {
   assert.equal(old.end_reason, 'handoff');
 });
 
-test('restart closes the old session as forgot and opens a new one', () => {
-  const { r, db, clock } = setup();
-  r.signIn('drill', A);
-  clock.advance(5 * 3600e3);
-  r.restart('drill', A);
-  const rows = db.prepare('SELECT * FROM rentals ORDER BY id').all();
-  assert.equal(rows.length, 2);
-  assert.equal(rows[0].end_reason, 'forgot');
-  assert.equal(rows[1].ended_at, null);
-});
-
 test('cannot sign out an item you do not have', () => {
   const { r } = setup();
   assert.throws(() => r.signOut('drill', A), { code: 'not_yours' });
@@ -84,4 +73,66 @@ test('database refuses two active sessions for one item', () => {
 test('unknown item is rejected', () => {
   const { r } = setup();
   assert.throws(() => r.signIn('nope', A), { code: 'no_item' });
+});
+
+// ----- scan: one scan does the right thing automatically -----
+
+test('scan: first scan signs in, later scan signs out', () => {
+  const { r, clock } = setup();
+  assert.equal(r.scan('drill', A).action, 'signed_in');
+  clock.advance(5 * 60e3);
+  assert.equal(r.scan('drill', A).action, 'signed_out');
+  assert.equal(r.active('drill'), null);
+});
+
+test('scan: a quick second scan is ignored as a duplicate', () => {
+  const { r, clock } = setup();
+  r.scan('drill', A);
+  clock.advance(10e3);
+  assert.equal(r.scan('drill', A).action, 'duplicate');
+  assert.equal(r.active('drill').phone, A);
+});
+
+test('scan: another person scanning signs the first out and themselves in', () => {
+  const { r, db } = setup();
+  r.scan('drill', A);
+  const res = r.scan('drill', B);
+  assert.equal(res.action, 'took_over');
+  assert.equal(res.previous.phone, A);
+  assert.equal(r.active('drill').phone, B);
+  assert.equal(db.prepare('SELECT end_reason FROM rentals WHERE phone = ?').get(A).end_reason, 'handoff');
+});
+
+test('resume: "still using it" after a sign-out relabels it forgot and signs back in', () => {
+  const { r, db, clock } = setup();
+  r.scan('drill', A);
+  clock.advance(3 * 3600e3);
+  r.scan('drill', A); // forgot last time, so this scan signed them out
+  r.resume('drill', A);
+  const rows = db.prepare('SELECT * FROM rentals ORDER BY id').all();
+  assert.equal(rows[0].end_reason, 'forgot');
+  assert.equal(rows[1].ended_at, null);
+  assert.equal(r.active('drill').phone, A);
+});
+
+test('resume: refused if someone else grabbed it, or too late', () => {
+  const { r, clock } = setup();
+  r.scan('drill', A);
+  clock.advance(5 * 60e3);
+  r.scan('drill', A);
+  r.scan('drill', B);
+  assert.throws(() => r.resume('drill', A), { code: 'held' });
+  clock.advance(5 * 60e3);
+  r.scan('drill', B);
+  clock.advance(20 * 60e3);
+  assert.throws(() => r.resume('drill', B), { code: 'too_late' });
+});
+
+test('resume: does nothing for a session that ended another way', () => {
+  const { r, clock } = setup();
+  r.scan('drill', A);
+  r.scan('drill', B); // A was handed off, not returned
+  clock.advance(60e3);
+  r.adminEnd('drill');
+  assert.throws(() => r.resume('drill', A), { code: 'too_late' });
 });

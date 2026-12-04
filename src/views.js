@@ -3,8 +3,15 @@
 const h = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
-const APP = process.env.APP_NAME || 'GearLog';
+const APP = process.env.APP_NAME || 'EquipmentLog';
+
+// Changes on every server start. Appended to the stylesheet URL so browsers fetch
+// fresh styles after an update, and used by the QR board to reload itself.
+const BUILD = Date.now().toString(36);
 const TZ = process.env.TZ || undefined;
+
+// Item pictures are always our own paths (/demo/... or /images/...).
+const imgSrc = (url) => (typeof url === 'string' && /^\/(demo|images)\/[\w.-]+$/.test(url) ? url : null);
 
 const maskPhone = (p) => '•••-' + String(p).slice(-4);
 
@@ -50,6 +57,8 @@ const MESSAGES = {
   wait: ['warn', 'Wait 30 seconds before requesting another code.'],
   sms_failed: ['warn', "We couldn't send the text. Try again in a moment."],
   bad_password: ['warn', 'Wrong password.'],
+  photo_saved: ['ok', 'Photo updated.'],
+  bad_image: ['warn', 'The photo must be a PNG, JPEG or WebP under 5 MB.'],
 };
 
 function flash(code) {
@@ -67,7 +76,7 @@ function layout({ title, body, phone, devMode, wide = false }) {
 <title>${h(title ? `${title} · ${APP}` : APP)}</title>
 <link rel="preconnect" href="https://api.fontshare.com">
 <link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700,900&display=swap">
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=${BUILD}">
 </head>
 <body>
 ${devMode ? '<div class="devbar">DEV MODE · texts are not sent · codes are shown on screen</div>' : ''}
@@ -82,80 +91,102 @@ ${body}
 </html>`;
 }
 
-function homePage({ phone, mine, now, msg, devMode }) {
-  const list = mine.length
-    ? `<ul class="list">${mine
-        .map(
-          (r) => `<li>
-            <a href="/i/${encodeURIComponent(r.item_id)}"><strong>${h(r.name)}</strong></a>
-            <span class="muted">since ${h(fmtTime(r.started_at))} · ${h(fmtDuration(now - r.started_at))}</span>
-          </li>`
-        )
-        .join('')}</ul>`
-    : `<p class="muted">You don't have any equipment right now.</p>`;
+function boardPage({ items, phone, devMode, msg }) {
+  const cards = items
+    .map(
+      (it) => `<div class="qcard ${it.out ? 'is-out' : ''}" data-id="${h(it.id)}">
+        ${imgSrc(it.image) ? `<div class="qphoto"><img src="${h(imgSrc(it.image))}" alt="${h(it.name)}"></div>` : ''}
+        <a href="${h(it.url)}" class="qimg" title="Open (records a scan)"><img src="${it.qr}" alt="QR code for ${h(it.name)}"></a>
+        <div class="qname">${h(it.name)}</div>
+        <div class="qstatus">${it.out ? `<span class="pill">Out</span> <span class="qwho">${h(it.holder)} · ${h(it.since)}</span>` : '<span class="pill pill-free">Available</span>'}</div>
+      </div>`
+    )
+    .join('');
   return layout({
     title: '',
     phone,
     devMode,
+    wide: true,
     body: `${flash(msg)}
-<section class="card hero">
-  <p class="eyebrow">Equipment sign-in</p>
-  <h1>Scan a tag to <span class="grad">grab gear</span>.</h1>
-  <p class="muted">Scan the QR code or tap the NFC tag on any item to sign in or out.</p>
+<section class="board-head">
+  <p class="eyebrow">Live demo</p>
+  <h1>Scan a code to <span class="grad">sign in or out</span>.</h1>
+  <p class="muted">Point your phone camera at a QR code. First scan: sign in. Scan again: sign out. If someone else has it, your scan takes it over.</p>
 </section>
-${phone ? `<section class="card"><h2>Your equipment</h2>${list}</section>` : ''}`,
+<section class="qgrid">${cards || '<p class="muted">No items yet. Add some at <a href="/admin">/admin</a>.</p>'}</section>
+<p class="fine center">Status updates live · <a href="/admin">Admin dashboard</a></p>
+<script>
+(function () {
+  function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  async function tick() {
+    try {
+      const res = await fetch('/api/status', { cache: 'no-store' });
+      // The server restarted with a new version: reload to pick up changes.
+      if (res.headers.get('X-Build') && res.headers.get('X-Build') !== '${BUILD}') return location.reload();
+      const rows = await res.json();
+      rows.forEach(function (r) {
+        const card = document.querySelector('.qcard[data-id="' + CSS.escape(r.id) + '"]');
+        if (!card) return location.reload();
+        const was = card.classList.contains('is-out');
+        card.classList.toggle('is-out', r.out);
+        card.querySelector('.qstatus').innerHTML = r.out
+          ? '<span class="pill">Out</span> <span class="qwho">' + esc(r.holder) + ' · ' + esc(r.since) + '</span>'
+          : '<span class="pill pill-free">Available</span>';
+        if (was !== r.out) { card.classList.remove('flash-change'); void card.offsetWidth; card.classList.add('flash-change'); }
+      });
+      if (rows.length !== document.querySelectorAll('.qcard').length) location.reload();
+    } catch (e) {}
+  }
+  setInterval(tick, 2000);
+})();
+</script>`,
   });
 }
 
-function itemPage({ item, active, phone, now, msg, maxHours, devMode }) {
+// The confirmation screen shown after a scan. The scan itself already did the work.
+const RESULT_TEXT = {
+  signed_in: ['in', 'Signed in', "It's yours. Scan again when you return it."],
+  took_over: ['in', 'Signed in', 'The previous person was signed out and got a text.'],
+  duplicate: ['in', 'Already signed in', 'You scanned twice. Nothing changed.'],
+  resumed: ['in', 'Signed back in', 'Your earlier session was marked "forgot to sign out".'],
+  signed_out: ['out', 'Signed out', 'Thanks for returning it.'],
+  held: ['warn', 'Someone else has it', 'Another person scanned it in the meantime. Scan again to take it over.'],
+  too_late: ['warn', 'Too late to undo', 'Scan the tag again to sign in.'],
+};
+
+function resultPage({ item, action, active, phone, now, maxHours, devMode }) {
   const id = encodeURIComponent(item.id);
-  const action = (path, label, cls = 'btn') =>
-    `<form method="post" action="/i/${id}/${path}"><button class="${cls}">${label}</button></form>`;
-
-  let state;
-  if (!active) {
-    state = `
-      <div class="status status-free"><span class="pill">Available</span></div>
-      ${action('sign-in', "Sign in · I'm taking it")}`;
-  } else if (active.phone === phone) {
-    const age = now - active.started_at;
-    const justNow = age < 2 * 60 * 1000;
-    state = `
-      <div class="status status-mine">
-        <span class="pill">You have this</span>
-        <p>Signed in ${h(fmtTime(active.started_at))} · <strong>${h(fmtDuration(age))}</strong></p>
-      </div>
-      ${justNow ? `<p class="note">You signed in less than 2 minutes ago. If you scanned twice by accident, nothing has changed.</p>` : ''}
-      ${action('sign-out', "Sign out · I'm returning it")}
-      ${
-        justNow
-          ? ''
-          : `<details class="forgot">
-              <summary>Forgot to sign out last time?</summary>
-              <p class="muted">If you returned it earlier without signing out and you're taking it again now, start a new session. The old one is marked "forgot to sign out".</p>
-              ${action('restart', 'Start a new session', 'btn btn-ghost')}
-            </details>`
-      }`;
-  } else {
-    state = `
-      <div class="status status-other">
-        <span class="pill">In use</span>
-        <p>Signed in by <strong>${h(maskPhone(active.phone))}</strong> since ${h(fmtTime(active.started_at))} · ${h(fmtDuration(now - active.started_at))}</p>
-      </div>
-      <p class="note">If you have this item now, take it over. This signs the other person out, and they'll get a text.</p>
-      ${action('take-over', 'I have it now · take over')}`;
+  let [kind, title, sub] = RESULT_TEXT[action] || [];
+  if (!kind) {
+    // Visited without a scan result, e.g. from a bookmark: just show the status.
+    if (!active) [kind, title, sub] = ['out', 'Available', 'Scan the tag to sign in.'];
+    else if (active.phone === phone) [kind, title, sub] = ['in', 'You have this', `Since ${fmtTime(active.started_at)}.`];
+    else [kind, title, sub] = ['warn', 'In use', `By ${maskPhone(active.phone)} since ${fmtTime(active.started_at)}.`];
   }
-
+  const icon = { in: '✓', out: '↩', warn: '!' }[kind];
   return layout({
-    title: item.name,
+    title: `${title} · ${item.name}`,
     phone,
     devMode,
-    body: `${flash(msg)}
-<section class="card">
-  <p class="eyebrow">Item · ${h(item.id)}</p>
-  <h1>${h(item.name)}</h1>
-  ${state}
-  <p class="fine">Sessions end automatically after ${h(maxHours)} hours.</p>
+    body: `
+<section class="result result-${kind}">
+  ${
+    imgSrc(item.image)
+      ? `<div class="result-photo"><img src="${h(imgSrc(item.image))}" alt="${h(item.name)}"><div class="result-icon result-badge" aria-hidden="true">${icon}</div></div>`
+      : `<div class="result-icon" aria-hidden="true">${icon}</div>`
+  }
+  <h1>${h(title)}</h1>
+  <p class="result-item">${h(item.name)}</p>
+  <p class="muted">${h(sub)}</p>
+  <p class="fine">${h(fmtTime(now))}${kind === 'in' ? ` · auto sign-out after ${h(maxHours)}h` : ''}</p>
+  ${
+    action === 'signed_out'
+      ? `<form method="post" action="/i/${id}/resume" class="undo">
+           <p class="muted small">Forgot to sign out last time, and you're using it now?</p>
+           <button class="btn btn-ghost btn-small">I'm still using it · sign me back in</button>
+         </form>`
+      : ''
+  }
 </section>`,
   });
 }
@@ -168,7 +199,7 @@ function loginPage({ next, msg, devMode, itemName }) {
 <section class="card">
   <p class="eyebrow">${itemName ? h(itemName) : 'One-time setup'}</p>
   <h1>Verify your <span class="grad">phone</span></h1>
-  <p class="muted">We'll text you a 6-digit code. You only do this once on each phone.</p>
+  <p class="muted">We'll text you a 6-digit code. You only do this once on each phone. After that, scanning a tag records it automatically.</p>
   <form method="post" action="/login/send" class="stack">
     <input type="hidden" name="next" value="${h(next)}">
     <label>Phone number
@@ -225,18 +256,26 @@ function adminPage({ items, history, now, maxHours, baseUrl, msg, devMode }) {
       const out = it.phone != null;
       const age = out ? now - it.started_at : 0;
       return `<tr>
-        <td><a href="/i/${encodeURIComponent(it.id)}"><strong>${h(it.name)}</strong></a><div class="muted mono small">${h(it.id)}</div></td>
+        <td class="thumbcell">
+          <form method="post" action="/admin/items/${encodeURIComponent(it.id)}/photo" enctype="multipart/form-data" class="thumbform" title="Change photo">
+            <label class="thumb">
+              ${imgSrc(it.image) ? `<img src="${h(imgSrc(it.image))}" alt="">` : '<span>+ Photo</span>'}
+              <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" onchange="this.form.submit()" hidden>
+            </label>
+          </form>
+        </td>
+        <td><a href="/i/${encodeURIComponent(it.id)}/done"><strong>${h(it.name)}</strong></a><div class="muted mono small">${h(it.id)}</div></td>
         <td>${
           out
             ? `<span class="pill ${age > overdueMs ? 'pill-warn' : 'pill-out'}">Out</span> <span class="mono">${h(it.phone)}</span>
                <div class="muted small">since ${h(fmtTime(it.started_at))} · ${h(fmtDuration(age))}</div>`
             : '<span class="pill pill-free">Available</span>'
         }</td>
-        <td class="actions">
+        <td><div class="actions">
           ${out ? `<form method="post" action="/admin/items/${encodeURIComponent(it.id)}/end"><button class="btn btn-small btn-ghost">End session</button></form>` : ''}
           <a class="btn btn-small btn-ghost" href="/admin/labels?id=${encodeURIComponent(it.id)}" target="_blank">Label</a>
           <form method="post" action="/admin/items/${encodeURIComponent(it.id)}/delete" onsubmit="return confirm('Delete ${h(it.name.replace(/['"\\\n\r]/g, ''))} and its history?')"><button class="btn btn-small btn-danger">Delete</button></form>
-        </td>
+        </div></td>
       </tr>`;
     })
     .join('');
@@ -274,16 +313,17 @@ function adminPage({ items, history, now, maxHours, baseUrl, msg, devMode }) {
 
 <section class="card">
   <h2>Add item</h2>
-  <form method="post" action="/admin/items" class="row">
-    <input name="name" placeholder="e.g. DeWalt Drill #12" required>
-    <input name="id" placeholder="ID (optional, e.g. drill-12)" pattern="[a-zA-Z0-9_-]{1,40}">
+  <form method="post" action="/admin/items" class="row" enctype="multipart/form-data">
+    <input name="name" placeholder="e.g. Sony FX3 Camera" required>
+    <input name="id" placeholder="ID (optional, e.g. sony-fx3)" pattern="[a-zA-Z0-9_-]{1,40}">
+    <label class="filepick">Photo (optional)<input type="file" name="photo" accept="image/png,image/jpeg,image/webp"></label>
     <button class="btn btn-small">Add</button>
   </form>
 </section>
 
 <section class="card">
   <h2>Equipment</h2>
-  ${items.length ? `<div class="scroll"><table><thead><tr><th>Item</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="muted">No items yet. Add one above.</p>'}
+  ${items.length ? `<div class="scroll"><table><thead><tr><th>Photo</th><th>Item</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="muted">No items yet. Add one above.</p>'}
 </section>
 
 <section class="card">
@@ -297,7 +337,7 @@ function labelsPage({ labels }) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Labels · ${h(APP)}</title>
 <link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=satoshi@500,900&display=swap">
-<link rel="stylesheet" href="/style.css"></head>
+<link rel="stylesheet" href="/style.css?v=${BUILD}"></head>
 <body class="print">
 <div class="noprint printbar"><button class="btn btn-small" onclick="print()">Print</button>
 <span class="muted">Write the URL under each code onto an NFC tag (NTAG213/215) with an app such as NFC Tools.</span></div>
@@ -307,6 +347,7 @@ ${labels
     (l) => `<div class="label">
       <div class="label-head"><span class="dot"></span>${h(APP)}</div>
       <img src="${l.qr}" alt="QR code for ${h(l.name)}">
+      ${imgSrc(l.image) ? `<img class="label-photo" src="${h(imgSrc(l.image))}" alt="">` : ''}
       <div class="label-name">${h(l.name)}</div>
       <div class="label-cta">Scan or tap to sign in / out</div>
       <div class="label-url">${h(l.url)}</div>
@@ -330,8 +371,10 @@ module.exports = {
   h,
   maskPhone,
   REASONS,
-  homePage,
-  itemPage,
+  boardPage,
+  BUILD,
+  fmtDuration,
+  resultPage,
   loginPage,
   verifyPage,
   adminLoginPage,
